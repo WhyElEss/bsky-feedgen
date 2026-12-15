@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The image the boxes run: both stages must build.
+      - name: Build the image
+        run: docker build -t bsky-feedgen:ci .
+
+      # The suites run in the build stage, the same way as on the Pi:
+      # test:shell and test:adminpds need python3, which only that stage has.
+      - name: Build the test stage
+        run: docker build --target build -t bsky-feedgen:ci-build .
+
+      # Every "test:*" script in package.json, without network, each run the
+      # way package.json runs it (some set FEEDGEN_FILTERS_PATH). test:config
+      # reads four files the image leaves out, so they are mounted read-only.
+      - name: Test suites
+        run: |
+          failed=()
+          for t in $(jq -r '.scripts | keys[] | select(startswith("test:"))' package.json); do
+            echo "::group::$t"
+            if docker run --rm --network none \
+                 -v "$PWD/Dockerfile:/app/Dockerfile:ro" \
+                 -v "$PWD/.dockerignore:/app/.dockerignore:ro" \
+                 -v "$PWD/docker-compose.yml:/app/docker-compose.yml:ro" \
+                 -v "$PWD/.env.example:/app/.env.example:ro" \
+                 bsky-feedgen:ci-build yarn -s "$t"; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"; echo "::error::$t failed"; failed+=("$t")
+            fi
+          done
+          if [ ${#failed[@]} -gt 0 ]; then echo "Failed: ${failed[*]}"; exit 1; fi
+          echo "All suites passed."
