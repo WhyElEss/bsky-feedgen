@@ -40,7 +40,7 @@ save() { echo "$FAILS $SINCE $TOLD" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"; 
 # Short reasons only: an ntfy topic is readable by anyone who knows its name.
 notify() {
   [ -n "$NTFY_TOPIC" ] || return 0
-  curl -fsS -m 20 -H "Title: bsky-feedgen ingest" -H "Priority: high" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1
+  curl -fsS -m 20 --retry 2 --retry-delay 10 -H "Title: ${NTFY_HOST:+$NTFY_HOST: }bsky-feedgen ingest" -H "Priority: high" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1
 }
 
 # The newest cursor of ANY endpoint: a cursor is the time of an event on every

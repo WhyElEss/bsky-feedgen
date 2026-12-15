@@ -52,7 +52,7 @@ if ! ./scripts/backupAll.sh "$BACKUP_DIR"; then
     # same rule — an ntfy topic is public to whoever knows its name, so this
     # says what happened and never where. No topic set = log only.
     if [ -n "${NTFY_TOPIC:-}" ]; then
-        curl -fsS -m 20 -H "Title: bsky-feedgen backup" \
+        curl -fsS -m 20 --retry 2 --retry-delay 10 -H "Title: ${NTFY_HOST:+$NTFY_HOST: }bsky-feedgen backup" \
              -d "nightly backup FAILED - check the log on the box" \
              "${NTFY_URL:-https://ntfy.sh}/$NTFY_TOPIC" >/dev/null 2>&1 \
           || echo "!! could not send the failure notification either"

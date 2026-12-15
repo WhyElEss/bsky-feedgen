@@ -58,7 +58,7 @@ notify() {
     log "notify suppressed (throttled): $*"
     return
   fi
-  if curl -fsS -m 20 -H "Title: bsky-feedgen auto-purge" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1; then
+  if curl -fsS -m 20 --retry 2 --retry-delay 10 -H "Title: ${NTFY_HOST:+$NTFY_HOST: }bsky-feedgen auto-purge" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1; then
     { awk -v k="$key" '$1 != k' "$NOTIFIED" 2>/dev/null; echo "$key $now"; } > "$NOTIFIED.tmp" \
       && mv "$NOTIFIED.tmp" "$NOTIFIED"
   else
