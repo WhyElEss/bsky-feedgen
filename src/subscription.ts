@@ -71,6 +71,16 @@ const LIST_STARTUP_WAIT_MS = 30_000
 // The same event failing this many times is the event, not the database.
 const MAX_ATTEMPTS_PER_EVENT = 3
 
+// Connections in a row that brought nothing new before the next host is tried.
+// Two, not one: a single refusal is often a restart that is over in seconds. A
+// host that takes the connection and says nothing is left at once, because
+// noticing that has already cost a minute.
+const MAX_HOST_FAILURES = 2
+
+// Jetstream replays about a day and a half. A cursor further than this behind
+// the newest one held was left by a host used long ago, not wound back.
+const LEFTOVER_CURSOR_US = 48 * 60 * 60 * 1_000_000
+
 // Old posts are garbage-collected. How much each feed keeps is per-feed
 // config (retention: by age or by post count) — see filter.ts.
 
@@ -88,13 +98,29 @@ export class JetstreamSubscription {
   // that the list can be applied to it when it arrives.
   private unscreened = new Map<string, { uri: string; did: string }[]>()
   private attempts = 0
+  // The configured host first, then the ones that stand in for it.
+  private hosts: string[]
+  private hostIndex = 0
+  private hostFailures = 0
+  // The socket the watchdog cut for its silence.
+  private silentWs?: WebSocket
   // Failures per event, by its time. Kept for an event that was given up on,
   // too: the rewind on reconnect brings it back.
   private failures = new Map<number, number>()
   private stopped = false
   private timers: NodeJS.Timeout[] = []
 
-  constructor(public db: Database, public service: string) {}
+  // `service` is the configured host, and the key the cursor is kept under
+  // whichever host is being read: a cursor means the same on all of them, and a
+  // restart, which begins with the configured host again, has to find it.
+  constructor(public db: Database, public service: string, fallbacks: string[] = []) {
+    this.hosts = [service, ...fallbacks]
+  }
+
+  // The host being read from now.
+  get activeService(): string {
+    return this.hosts[this.hostIndex]
+  }
 
   async run(reconnectDelay: number) {
     // filters are loaded by FeedGenerator.create() before routing is built
@@ -147,6 +173,7 @@ export class JetstreamSubscription {
     // Stamped before terminating, not after: 'close' arrives asynchronously and
     // the next tick must not fire again while that reconnect is still landing.
     this.lastMessageAt = now
+    this.silentWs = ws
     // terminate(), not close(): a half-open socket will never answer a closing
     // handshake. This reaches 'close' below, which is the only reconnect path.
     ws.terminate()
@@ -155,6 +182,22 @@ export class JetstreamSubscription {
 
   private async gc() {
     await pruneFeeds(this.db)
+  }
+
+  // Decides, after a connection has ended, whether the next one goes to another
+  // host. What counts is whether this one moved the cursor, not whether it sent
+  // anything: a host stuck in its replay sends the same few events every time.
+  // It stays with the new host until that one fails; going back by itself would
+  // mean giving up a working connection to find out.
+  private judgeHost(silent: boolean, progressed: boolean) {
+    if (silent) this.hostFailures = MAX_HOST_FAILURES
+    else if (progressed) this.hostFailures = 0
+    else this.hostFailures++
+    if (this.hostFailures < MAX_HOST_FAILURES || this.hosts.length < 2) return
+    const from = this.activeService
+    this.hostIndex = (this.hostIndex + 1) % this.hosts.length
+    this.hostFailures = 0
+    console.warn(`jetstream: ${from} is not delivering, switching to ${this.activeService}`)
   }
 
   private connect(reconnectDelay: number) {
@@ -166,13 +209,14 @@ export class JetstreamSubscription {
         String(Math.max(0, this.cursor - CURSOR_REWIND_US)),
       )
     }
-    const url = `${this.service}/subscribe?${params.toString()}`
+    const url = `${this.activeService}/subscribe?${params.toString()}`
     console.log(`jetstream: connecting to ${url}`)
     // Stamped before the socket exists, so the watchdog never counts the time
     // spent connecting: a slow handshake would otherwise terminate itself.
     this.lastMessageAt = Date.now()
     const ws = new WebSocket(url, { handshakeTimeout: HANDSHAKE_TIMEOUT_MS })
     this.ws = ws
+    const cursorBefore = this.cursor ?? 0
 
     // One event at a time, in order: the cursor may only move past an event
     // that has been dealt with. After a failure the rest of this socket is
@@ -200,6 +244,10 @@ export class JetstreamSubscription {
       // A socket we have already replaced can still close late; acting on it
       // would open a second connection alongside the live one.
       if (this.ws !== ws || this.stopped) return
+      // A write of ours that failed says nothing about the host.
+      if (!abandoned) {
+        this.judgeHost(this.silentWs === ws, (this.cursor ?? 0) > cursorBefore)
+      }
       const delay = backoffDelay(reconnectDelay, this.attempts++)
       console.warn(`jetstream: disconnected, retrying in ${delay}ms`)
       setTimeout(() => {
@@ -376,11 +424,11 @@ export class JetstreamSubscription {
   private async loadCursor(): Promise<number | undefined> {
     const rows = await this.db.selectFrom('sub_state').selectAll().execute()
     const own = rows.find((r) => r.service === this.service)
-    if (own) return own.cursor
-    // A host we have not used before. A cursor is the time of an event and
+    const newest = Math.max(0, ...rows.map((r) => r.cursor))
+    if (own && newest - own.cursor <= LEFTOVER_CURSOR_US) return own.cursor
+    // A host we have not used before, or not for days. A cursor is the time of an event and
     // means the same on every Jetstream host, so carry on from the newest one
     // rather than lose what was posted while the box was being switched over.
-    const newest = Math.max(0, ...rows.map((r) => r.cursor))
     if (newest > 0) console.log(`jetstream: continuing from ${newest}, the newest cursor held`)
     return newest || undefined
   }

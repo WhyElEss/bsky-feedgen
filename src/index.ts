@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import dotenv from 'dotenv'
 import FeedGenerator from './server'
+import { fallbackHosts } from './jetstreamHosts'
 
 const run = async () => {
   dotenv.config()
@@ -10,13 +11,18 @@ const run = async () => {
     maybeStr(process.env.FEEDGEN_SERVICE_DID) ?? `did:web:${hostname}`
   const sqliteLocation = maybeStr(process.env.FEEDGEN_SQLITE_LOCATION) ?? ':memory:'
   if (sqliteLocation !== ':memory:') checkWritable(sqliteLocation)
+  const subscriptionEndpoint =
+    maybeStr(process.env.FEEDGEN_SUBSCRIPTION_ENDPOINT) ??
+    'wss://jetstream.us-east.bsky.network'
   const server = FeedGenerator.create({
     port: maybeInt(process.env.FEEDGEN_PORT) ?? 3000,
     listenhost: maybeStr(process.env.FEEDGEN_LISTENHOST) ?? 'localhost',
     sqliteLocation,
-    subscriptionEndpoint:
-      maybeStr(process.env.FEEDGEN_SUBSCRIPTION_ENDPOINT) ??
-      'wss://jetstream.us-east.bsky.network',
+    subscriptionEndpoint,
+    subscriptionFallbacks: fallbackHosts(
+      subscriptionEndpoint,
+      process.env.FEEDGEN_SUBSCRIPTION_FALLBACK,
+    ),
     publisherDid:
       maybeStr(process.env.FEEDGEN_PUBLISHER_DID) ?? 'did:example:alice',
     subscriptionReconnectDelay:

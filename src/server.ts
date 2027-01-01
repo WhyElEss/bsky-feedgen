@@ -36,6 +36,7 @@ const mountAdminUi = (
   app: express.Application,
   ctx: AppContext,
   startedAt: number,
+  activeEndpoint: () => string,
 ): void => {
   if ((process.env.FEEDGEN_ADMIN_UI ?? '').toLowerCase() !== 'on') return
 
@@ -94,7 +95,7 @@ const mountAdminUi = (
       auth: adminAuth,
       page: true,
       writable,
-      status: () => collectStatus(ctx.db, ctx.cfg, startedAt, writable),
+      status: () => collectStatus(ctx.db, ctx.cfg, startedAt, writable, activeEndpoint()),
       activity: () => collectActivity(ctx.db),
       labels: (feed) => labelCounts(ctx.db, feed),
       lab: (feed, filters, refresh) =>
@@ -151,7 +152,11 @@ export class FeedGenerator {
     watchFilters()
     const algos = buildAlgos()
 
-    const firehose = new JetstreamSubscription(db, cfg.subscriptionEndpoint)
+    const firehose = new JetstreamSubscription(
+      db,
+      cfg.subscriptionEndpoint,
+      cfg.subscriptionFallbacks,
+    )
 
     const server = createServer({
       validateResponse: true,
@@ -171,7 +176,7 @@ export class FeedGenerator {
     app.use(server.xrpc.router)
     app.use(wellKnown(ctx))
     app.use(iconRoutes())
-    mountAdminUi(app, ctx, Date.now())
+    mountAdminUi(app, ctx, Date.now(), () => firehose.activeService)
 
     return new FeedGenerator(app, db, firehose, cfg)
   }

@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { KNOWN_INSTANCES } from '../src/adminJetstream'
+import { fallbackHosts } from '../src/jetstreamHosts'
 
 let pass = 0
 let total = 0
@@ -93,6 +94,14 @@ check('...and the script probes the same', hosts.every((h) => probe.includes(`'$
   (probe.match(/wss:\/\//g) ?? []).length === hosts.length)
 check('.env.example starts on one of them',
   hosts.includes(file('.env.example').match(/^FEEDGEN_SUBSCRIPTION_ENDPOINT="(.*)"/m)?.[1] ?? ''))
+
+check('...and every one has a documented stand-in in the other region',
+  hosts.every((h) => {
+    const [other, ...rest] = fallbackHosts(h)
+    return rest.length === 0 && hosts.includes(other) && h.includes('us-east') !== other.includes('us-east')
+  }))
+check('.env.example explains how to choose the stand-in',
+  file('.env.example').includes('FEEDGEN_SUBSCRIPTION_FALLBACK'))
 
 console.log('\n── a data directory that cannot be written')
 const ro = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-ro-'))

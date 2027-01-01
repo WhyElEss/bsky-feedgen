@@ -46,6 +46,8 @@ export type StatusSnapshot = {
     publisherDid: string
     port: number
     subscriptionEndpoint: string
+    // Differs from the above while another host stands in for it.
+    activeEndpoint: string
     writable: boolean
   }
   filters: {
@@ -99,6 +101,7 @@ export const collectStatus = async (
   cfg: Config,
   startedAt: number,
   writable: boolean,
+  activeEndpoint: string = cfg.subscriptionEndpoint,
 ): Promise<StatusSnapshot> => {
   const now = Date.now()
 
@@ -218,6 +221,7 @@ export const collectStatus = async (
       publisherDid: cfg.publisherDid,
       port: cfg.port,
       subscriptionEndpoint: cfg.subscriptionEndpoint,
+      activeEndpoint,
       writable,
     },
     filters,

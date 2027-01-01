@@ -1,8 +1,10 @@
 import fs from 'node:fs'
+import http from 'node:http'
 import { WebSocketServer } from 'ws'
 import { createDb, migrateToLatest } from '../src/db'
 import { backoffDelay } from '../src/backoff'
 import { JetstreamSubscription } from '../src/subscription'
+import { fallbackHosts } from '../src/jetstreamHosts'
 import { loadFiltersOnce } from '../src/filter'
 
 // Covers the ingest path: what a Jetstream event does to the database.
@@ -367,8 +369,168 @@ const run = async () => {
     ]).execute()
     const s = new JetstreamSubscription(db6, 'wss://new.example')
     check('the newest cursor is carried over', (await (s as any).loadCursor()) === 1_700_000_000_000_000)
-    await db6.insertInto('sub_state').values({ service: 'wss://new.example', cursor: 5 }).execute()
-    check('...unless the host has its own', (await (s as any).loadCursor()) === 5)
+    await db6.insertInto('sub_state').values({ service: 'wss://new.example', cursor: 1_699_990_000_000_000 }).execute()
+    check('...unless the host has its own', (await (s as any).loadCursor()) === 1_699_990_000_000_000)
+    // Going back to a host used weeks ago: its row is older than anything
+    // Jetstream still replays, so it is a leftover and not a rewind.
+    await db6.updateTable('sub_state').set({ cursor: 1_690_000_000_000_000 }).where('service', '=', 'wss://new.example').execute()
+    check('...that is not a leftover from long ago', (await (s as any).loadCursor()) === 1_700_000_000_000_000)
+  }
+
+  console.log('\n── which host stands in for which')
+  {
+    const east = 'wss://jetstream.us-east.bsky.network'
+    const west = 'wss://jetstream.us-west.bsky.network'
+    check('west stands in for east', fallbackHosts(east).join() === west)
+    check('east stands in for west', fallbackHosts(west).join() === east)
+    // The numbered names lead to the same machine as the plain one.
+    check('a second name of the same region is not a stand-in',
+      fallbackHosts('wss://jetstream2.us-east.bsky.network').join() === west &&
+      fallbackHosts('wss://jetstream1.us-west.bsky.network').join() === east)
+    check('a host of your own gets none unasked', fallbackHosts('wss://jet.example').length === 0)
+    check('"off" switches it off', fallbackHosts(east, 'off').length === 0)
+    check('hosts can be named, in order',
+      fallbackHosts(east, ` wss://a.example, ${east} ,ws://b.example `).join() === 'wss://a.example,ws://b.example')
+    let threw = false
+    try { fallbackHosts(east, 'jetstream.example') } catch { threw = true }
+    check('one that is not a websocket address is refused at startup', threw)
+  }
+
+  console.log('\n── a Jetstream host that fails')
+  {
+    const T0 = at('2026-08-02T12:00:00.000Z')
+    const until = async (f: () => Promise<boolean> | boolean, tries = 150) => {
+      for (let i = 0; i < tries; i++) {
+        if (await f()) return true
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      return false
+    }
+    // A host whose behaviour the test sets: refuse with 503, or take the
+    // connection and do as told.
+    const host = async (onSocket?: (ws: any, cursor: number) => void) => {
+      const h = { url: '', hits: 0, cursors: [] as number[], refuse: !onSocket, close: () => {} }
+      const srv = http.createServer()
+      const wss = new WebSocketServer({ noServer: true })
+      srv.on('upgrade', (req, sock, head) => {
+        h.hits++
+        if (h.refuse) {
+          sock.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+          return
+        }
+        const cursor = Number(new URL(req.url ?? '/', 'http://x').searchParams.get('cursor') ?? 0)
+        h.cursors.push(cursor)
+        wss.handleUpgrade(req, sock, head, (ws) => onSocket!(ws, cursor))
+      })
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+      h.url = `ws://127.0.0.1:${(srv.address() as any).port}`
+      h.close = () => { for (const c of wss.clients) c.terminate(); srv.close() }
+      return h
+    }
+    const start = async (primary: string, fallbacks: string[], cursor: number | undefined = T0) => {
+      const d = createDb(':memory:')
+      await migrateToLatest(d)
+      const s: any = new (JetstreamSubscription as any)(d, primary, fallbacks)
+      s.cursor = cursor
+      s.connect(2)
+      return { d, s }
+    }
+    const talks = (time: number, rkey: string) => (ws: any) => ws.send(commit({ text: 'coffee', rkey, time }))
+    const [log, warn, error] = [console.log, console.warn, console.error]
+    const quiet = () => { console.log = console.warn = console.error = () => {} }
+    const loud = () => { console.log = log; console.warn = warn; console.error = error }
+
+    {
+      const a = await host()
+      const b = await host(talks(T0 + 1_000_000, 'f1'))
+      quiet()
+      const { d, s } = await start(a.url, [b.url])
+      const moved = await until(() => s.cursor === T0 + 1_000_000)
+      loud()
+      check('one that refuses is left for the other', moved && s.activeService === b.url)
+      check('...after a second try, not the first', a.hits === 2, String(a.hits))
+      check('...from the same place', b.cursors[0] === T0 - 5_000_000, String(b.cursors[0]))
+      await s.saveCursor()
+      const saved = await d.selectFrom('sub_state').selectAll().execute()
+      check('the cursor stays with the configured host, for a restart to find',
+        saved.length === 1 && saved[0].service === a.url && saved[0].cursor === T0 + 1_000_000,
+        JSON.stringify(saved))
+      s.stop(); a.close(); b.close()
+    }
+    {
+      const a = await host(talks(T0 + 3_000_000, 'g2'))
+      a.refuse = true
+      let sock: any
+      const b = await host((ws) => { sock = ws; talks(T0 + 1_000_000, 'g1')(ws) })
+      quiet()
+      const { s } = await start(a.url, [b.url])
+      await until(() => s.cursor === T0 + 1_000_000)
+      a.refuse = false
+      b.refuse = true
+      sock?.terminate()
+      const back = await until(() => s.cursor === T0 + 3_000_000)
+      loud()
+      check('when the stand-in fails too, the first is tried again', back && s.activeService === a.url)
+      s.stop(); a.close(); b.close()
+    }
+    {
+      // 2026-12-07: takes the connection, replays a little, then says nothing.
+      const a = await host(talks(T0 + 1_000_000, 'h1'))
+      const b = await host(talks(T0 + 2_000_000, 'h2'))
+      quiet()
+      const { s } = await start(a.url, [b.url])
+      await until(() => s.cursor === T0 + 1_000_000)
+      s.lastMessageAt = Date.now() - 61_000
+      s.checkAlive()
+      const moved = await until(() => s.cursor === T0 + 2_000_000)
+      loud()
+      check('one that goes silent is left at once', moved && a.hits === 1 && s.activeService === b.url, `hits ${a.hits}`)
+      s.stop(); a.close(); b.close()
+    }
+    {
+      // Takes the connection, repeats what we have, hangs up.
+      const a = await host((ws) => { talks(T0, 'i1')(ws); ws.close() })
+      const b = await host(talks(T0 + 2_000_000, 'i2'))
+      quiet()
+      const { s } = await start(a.url, [b.url])
+      const moved = await until(() => s.cursor === T0 + 2_000_000)
+      loud()
+      check('so is one that hangs up without bringing anything new', moved && a.hits === 2, `hits ${a.hits}`)
+      s.stop(); a.close(); b.close()
+    }
+    {
+      // An ordinary drop: every connection brings something new before it ends.
+      let n = 0
+      const a = await host((ws) => { n++; talks(T0 + n * 1_000_000, `j${n}`)(ws); setTimeout(() => ws.close(), 20) })
+      const b = await host(() => {})
+      quiet()
+      const { s } = await start(a.url, [b.url])
+      await until(() => a.hits >= 6)
+      loud()
+      check('a working host that drops now and then is kept', a.hits >= 6 && b.hits === 0, `${a.hits}/${b.hits}`)
+      s.stop(); a.close(); b.close()
+    }
+    {
+      // The database failing is not the host failing.
+      const a = await host(talks(T0 + 1_000_000, 'k1'))
+      const b = await host(() => {})
+      quiet()
+      const { d, s } = await start(a.url, [b.url])
+      ;(d as any).insertInto = () => { throw new Error('disk full') }
+      await until(() => a.hits >= 5)
+      loud()
+      check('a write that fails does not blame the host', a.hits >= 5 && b.hits === 0, `${a.hits}/${b.hits}`)
+      s.stop(); a.close(); b.close()
+    }
+    {
+      const a = await host()
+      quiet()
+      const { s } = await start(a.url, [])
+      const kept = await until(() => a.hits >= 4)
+      loud()
+      check('with no stand-in it keeps trying the only one', kept && s.activeService === a.url)
+      s.stop(); a.close()
+    }
   }
 
   console.log(`\n${pass === total ? 'All' : `${pass} of`} ${total} checks passed`)

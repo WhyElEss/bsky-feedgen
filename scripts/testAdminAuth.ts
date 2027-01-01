@@ -445,6 +445,7 @@ const run = async () => {
       hostname: 'feed.example.com',
       sqliteLocation: DB,
       subscriptionEndpoint: 'wss://jetstream1.example',
+      subscriptionFallbacks: ['wss://jetstream2.example'],
       serviceDid: 'did:plc:service',
       publisherDid: 'did:plc:publisher',
       subscriptionReconnectDelay: 3000,
@@ -468,6 +469,12 @@ const run = async () => {
     check('...and its lag is seconds, not microseconds', (s.cursors[0]?.lagSec ?? -1) < 60)
     check('the filters file is digested', (s.filters.sha256 ?? '').length === 12)
     check('the box reports which mode it is in', s.service.writable === false)
+    check('the host being read is the configured one unless told otherwise',
+      s.service.activeEndpoint === 'wss://jetstream1.example')
+    const moved = await collectStatus(db, cfg, Date.now(), false, 'wss://jetstream2.example')
+    check('...and both are reported after a switch',
+      moved.service.activeEndpoint === 'wss://jetstream2.example' &&
+      moved.service.subscriptionEndpoint === 'wss://jetstream1.example')
     check('process uptime is measured, not guessed', s.box.processUptimeSec >= 90)
 
     // "Routed" is what the process started with. A feed added to the file

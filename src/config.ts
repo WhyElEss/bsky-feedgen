@@ -22,6 +22,8 @@ export type Config = {
   hostname: string
   sqliteLocation: string
   subscriptionEndpoint: string
+  // Hosts to read from when that one fails, in order. See jetstreamHosts.ts.
+  subscriptionFallbacks: string[]
   serviceDid: string
   publisherDid: string
   subscriptionReconnectDelay: number

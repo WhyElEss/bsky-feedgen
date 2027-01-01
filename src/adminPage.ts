@@ -1291,6 +1291,13 @@ export const ADMIN_PAGE = `<!doctype html>
           : kv('Status', 'not in use', 'pill idle'),
         kv('Cursor at', c.at ? c.at.replace('T', ' ').replace('.000Z', 'Z') : '—', 'mono small')
       ])]);
+      // The cursor stays under the configured name whichever host is read.
+      if (active && s.service.activeEndpoint !== c.service) {
+        card.appendChild(h('p', { class: 'small warn-text note', text: 'Reading from ' +
+          s.service.activeEndpoint.replace(/^wss?:\\/\\//, '') +
+          ', standing in: the configured host stopped delivering. It stays there ' +
+          'until that one fails or the service restarts.' }));
+      }
       if (!active) {
         card.appendChild(h('p', { class: 'small muted note', text:
           'Left over from an earlier endpoint. The cursor is frozen at the ' +
@@ -3710,7 +3717,7 @@ export const ADMIN_PAGE = `<!doctype html>
   // quietly serves stale posts. That has happened here once already.
   function renderInstances(s) {
     var box = h('div', {}, []);
-    var active = s.service.subscriptionEndpoint;
+    var active = s.service.activeEndpoint;
 
     var btn = h('button', { text: jetstream.busy ? 'Measuring…' : 'Measure lag' });
     btn.disabled = jetstream.busy;
@@ -3743,6 +3750,8 @@ export const ADMIN_PAGE = `<!doctype html>
       var action = h('td', {}, []);
       if (isActive) {
         action.appendChild(h('span', { class: 'pill ok', text: 'in use' }));
+      } else if (r.endpoint === s.service.subscriptionEndpoint) {
+        action.appendChild(h('span', { class: 'pill warn', text: 'configured' }));
       } else if (!r.error) {
         var use = h('button', { class: 'chip', text: 'use this' });
         use.addEventListener('click', function () {
@@ -3778,7 +3787,8 @@ export const ADMIN_PAGE = `<!doctype html>
     }
     box.appendChild(tools);
 
-    // Switching is two manual steps and this says so. The endpoint is read once
+    // A host that fails is left by the service itself; this is for choosing the
+    // one it starts with. That is two manual steps and this says so. The endpoint is read once
     // at startup, .env is not mounted into the container, and a container does
     // not restart itself — a button that claimed to switch would be lying.
     if (jetstream.chosen) {
@@ -3793,9 +3803,9 @@ export const ADMIN_PAGE = `<!doctype html>
           'either step: the endpoint is read once at startup, .env is not mounted ' +
           'into the container, and the container cannot restart itself.' }),
         h('p', { class: 'small muted', text:
-          'sub_state is keyed by the endpoint STRING, so the new one starts with ' +
-          'no cursor and ingest resumes live — you lose only the restart itself. ' +
-          'The old row stays behind, frozen, and shows up above as not in use.' })
+          'Ingest carries on from the newest cursor held, so nothing posted ' +
+          'meanwhile is lost. The old row stays behind, frozen, and shows up ' +
+          'above as not in use.' })
       ]));
     }
     return box;

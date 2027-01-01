@@ -89,6 +89,7 @@ const STATUS = {
       publisherDid: 'did:plc:p',
       port: 3000,
       subscriptionEndpoint: 'wss://jet1.example',
+      activeEndpoint: 'wss://jet1.example',
       writable: true,
     },
     filters: { path: '/data/filters.json', exists: true, modified: null, sizeBytes: 10, sha256: 'abc123abc123' },
@@ -1003,6 +1004,25 @@ const run = async () => {
   check('...and the restart command', chosen.includes('docker compose up -d bsky-feedgen'))
   check('...saying plainly that the page cannot do it itself',
     chosen.includes('cannot restart itself'))
+  check('...and that the move loses nothing', chosen.includes('carries on from the newest cursor'))
+
+  // The service moved to a stand-in by itself. The cursor row keeps the
+  // configured name, so the page has to say where posts really come from.
+  check('nothing about a stand-in while the configured host works', !chosen.includes('standing in'))
+  const refresh = async () => {
+    walk(app).find((e) => e.tagName === 'BUTTON' && e.textContent === 'Refresh')!.handlers['click']()
+    await settle()
+  }
+  STATUS.status.service.activeEndpoint = 'wss://jet2.example'
+  await refresh()
+  const rowOf = (name: string) =>
+    textOf(find(app, 'tr').find((r) => textOf(r).startsWith(name))!)
+  check('a stand-in host is named', textOf(app).includes('jet2.example, standing in'))
+  check('...and is the one marked in use', rowOf('jet2.example').includes('in use'), rowOf('jet2.example'))
+  check('...while the configured one is marked as failed over',
+    rowOf('jet1.example').includes('configured') && !rowOf('jet1.example').includes('in use'), rowOf('jet1.example'))
+  STATUS.status.service.activeEndpoint = 'wss://jet1.example'
+  await refresh()
 
   console.log('\n── the identity check')
   const idBtn = walk(app).find((e) => e.textContent === 'Check identity')!

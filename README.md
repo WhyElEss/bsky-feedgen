@@ -5,6 +5,7 @@ Self-hosted [Bluesky feed generator](https://github.com/bluesky-social/feed-gene
 **What you get over the official starter kit:**
 
 - **[Jetstream](https://github.com/bluesky-social/jetstream) instead of the raw firehose** — lightweight JSON over WebSocket, server-side collection filtering. A fraction of the CPU and traffic; this is what makes a Pi comfortable.
+- **Moves to another Jetstream host by itself** — when the one it reads from refuses connections or goes silent, ingest carries on from the same point on the other region's host ([details](#when-a-jetstream-host-fails)).
 - **SQLite on disk** with a persisted cursor — restarts and reboots lose nothing.
 - **Many feeds, one process** — all your feeds share a single Jetstream connection, one database and one tunnel. Each keeps its own patterns, its own moderation list and its own retention window.
 - **Hot-reloadable filters in one JSON file** (`data/filters.json`) — regex include/exclude with SkyFeed-compatible semantics, author-DID feeds, GIF/quote-post toggles, moderation-list exclusion. Edit the file; the running service picks it up in ~10 seconds. A broken edit is rejected — the service keeps the previous config and logs the error.
@@ -318,7 +319,9 @@ docker compose run --rm bsky-feedgen yarn probeWatchdog
 #  * Jetstream's playback buffer is finite (order of a day). A cursor older than
 #    the buffer is NOT honoured — the stream silently starts at the oldest
 #    retained event, so you may backfill far less than you asked for. Verify
-#    what actually landed; the cursor value alone will not tell you.
+#    what actually landed; the cursor value alone will not tell you. One more
+#    than 48 hours behind another row of sub_state is taken for a leftover of a
+#    host used long ago and ignored: ingest starts from the newest row instead.
 #  * Rows carry the event's own timestamp, so replayed posts land in their true
 #    position in the feed rather than on top of it. Rewinding further back than
 #    a feed's retention window therefore achieves nothing.
@@ -352,6 +355,14 @@ mv data/_bk.sqlite ~/backup.sqlite
 ```
 
 `backupAll.sh` takes everything you would need to rebuild the box: the database (through SQLite's own backup API, so the copy is consistent rather than a torn read of a live file), the project tree **including `.env`**, all of `data/` — filters, logos, avatar blobs, record backups — every feed record as currently published, the service DID's PLC document, the resolved docker state, a generated `RESTORE.md` and a `SHA256SUMS` manifest. The service stays up throughout. It picks the first compose service by default; set `FEEDGEN_SERVICE` if yours is ordered differently, and note it needs root for any part of `data/` that does not belong to whoever runs it. **The output contains secrets** — `.env` and the expanded compose config — so keep it somewhere private.
+
+### When a Jetstream host fails
+
+The service reads from `FEEDGEN_SUBSCRIPTION_ENDPOINT` and moves to a stand-in by itself when that host stops delivering: at once when it goes silent for a minute, and after two connections in a row that bring nothing new (refused, HTTP 503, hung up). Ingest carries on from the same cursor, so nothing is lost. It stays with the stand-in until that one fails too, or until a restart, which begins with the configured host again.
+
+The public hosts are two machines, one per region, under four names, so the stand-in for each is the **other region**. A host of your own gets none unless you name it. `FEEDGEN_SUBSCRIPTION_FALLBACK` changes this: a comma-separated list of hosts to try in order, or `off`.
+
+A move is logged as `jetstream: … is not delivering, switching to …` and shown on `/admin` under Ingest. What it cannot see is a host that delivers, but late; `probeJetstream.js` measures that. If every host fails, `watch-ingest.sh` is what tells you.
 
 ### Editing the config from outside
 
